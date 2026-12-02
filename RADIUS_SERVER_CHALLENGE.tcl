@@ -13,6 +13,31 @@ proc get_user_v2 {username} {
     return [concat $rec {EXISTS 1}]
 }
 
+# Verifies a password against the hash of the given round.
+# hash_list : Tcl list, one entry per round, each entry is SALT:SHA256HEX or SHA256HEX
+# round     : index of the round to check (0 = first password)
+# Returns 1 if the password matches, 0 otherwise.
+# The hash is SHA-256 of SALT followed by the password (the salt may be empty).
+proc check_password_hash {hash_list round password} {
+    if {$password eq ""} { return 0 }
+    if {![string is integer -strict $round] || $round < 0 || $round >= [llength $hash_list]} { return 0 }
+
+    set hash_entry [lindex $hash_list $round]
+    set colon [string last ":" $hash_entry]
+    if {$colon >= 0} {
+        set hash_salt [string range $hash_entry 0 [expr {$colon - 1}]]
+        set hash_expected [string range $hash_entry [expr {$colon + 1}] end]
+    } else {
+        set hash_salt ""
+        set hash_expected $hash_entry
+    }
+    if {$hash_expected eq ""} { return 0 }
+
+    binary scan [sha256 $hash_salt$password] H* hash_computed
+    if {$hash_computed eq [string tolower $hash_expected]} { return 1 }
+    return 0
+}
+
 # Appends the F5 Vendor-Specific Attributes (AVP 26) to the variable named by $avp_var.
 # $user_data is the result of [array get USER], $username is only used for logging.
 # RespLength is NOT touched: the caller computes it with [string length].
@@ -49,11 +74,11 @@ proc add_f5_vsa {avp_var user_data username} {
 when RULE_INIT {
     set static::client_list "radius_clients"
     # String data group: key = user name, value = Tcl key/value list
-    # e.g. user1 := "PASSWORD1 pass1 CHALLENGE 0 INFO f5adminltm ROLE 0 PASSWORD2 pass2 PARTITION all SHELL tmsh UID 0 GID 0"
+    # e.g. user1 := "PASSWORD_HASH {SALT1:HASH1 SALT2:HASH2} INFO f5adminltm ROLE 0 PARTITION all SHELL tmsh UID 0 GID 0"
+    # PASSWORD_HASH is a list with one entry per authentication round (SALT:SHA256HEX or SHA256HEX).
     set static::user_list "radius_users"
     # F5 Vendor-Specific Attributes sent on Access-Accept.
     # Each entry: {USER record key, Vendor-Id, Vendor-Type, format (int|str)}
-    # Only Role (1) and Info-1 (12) are confirmed. The others MUST be checked against your dictionary.
     set static::vsa_defs {
         {ROLE      3375  1 int}
         {PARTITION 3375  2 str}
@@ -207,44 +232,61 @@ when CLIENT_DATA {
         ########## END OF PASSWORD DECRYPTION ############################
 
         ########## START OF AUTHENTICATION ############################
-        set state_username [expr { $STATE eq "" ? "" : [table lookup -subtable radius_state -- $STATE] }]
         set USER(EXISTS) 0
         array set USER [call get_user_v2 $USER_NAME]
-        if { $state_username eq "" } {
-            # first Authentication packet
-            # An empty decrypted password is never accepted, even if the record has an empty PASSWORD1
-            if {$USER(EXISTS) && [info exists USER(PASSWORD1)] && $PASSWORD ne "" && $PASSWORD eq $USER(PASSWORD1)} {
-                if {[info exists USER(CHALLENGE)] && $USER(CHALLENGE)} {
-                    set ResponseCode 11
-                    set RAVP(18) "Additional Password"
-                    # create a dynamic STATE value and store it in the table for 2 minutes
-                    # with client IP + username as value (State is bound to both)
-                    binary scan [md5 [AES::key 128]] H* state_value
-                    # Fallback if AES::key is not available on your version:
-                    # binary scan [md5 $USER_NAME[clock clicks][IP::client_addr][expr {rand()}]] H* state_value
-                    table add -subtable radius_state -- $state_value "[IP::client_addr] $USER_NAME" 120 300
-                    set RAVP(24) $state_value
-                } else {
-                    set ResponseCode 2
-                    set RAVP(18) "AUTHENTICATION SUCCEEDED"
-                }
+
+        # List of password hashes: one entry per authentication round
+        set HASH_LIST ""
+        if {$USER(EXISTS) && [info exists USER(PASSWORD_HASH)]} {
+            if {[catch {llength $USER(PASSWORD_HASH)}]} {
+                log local0. "Invalid PASSWORD_HASH list in data group for $USER_NAME"
             } else {
-                # password verification failed
-                set ResponseCode 3
-                if {![info exists RAVP(18)]} {set RAVP(18) "wrong username Password"}
+                set HASH_LIST $USER(PASSWORD_HASH)
             }
-        } else {
-            # second Authentication packet, first packet response was challenge
-            if {$USER(EXISTS) && [info exists USER(PASSWORD2)] && $PASSWORD ne "" && "[IP::client_addr] $USER_NAME" eq $state_username && $PASSWORD eq $USER(PASSWORD2)} {
+        }
+        set HASH_COUNT [llength $HASH_LIST]
+
+        # Determine the current round (0 = first password)
+        # The State table value is a Tcl list: CLIENT_IP USER_NAME NEXT_ROUND
+        set ROUND 0
+        set STATE_OK 1
+        if {$STATE ne ""} {
+            set state_ctx [table lookup -subtable radius_state -- $STATE]
+            # Single use: always deleted
+            table delete -subtable radius_state -- $STATE
+            if {$state_ctx ne ""} {
+                if {[lindex $state_ctx 0] eq [IP::client_addr] && [lindex $state_ctx 1] eq $USER_NAME} {
+                    set ROUND [lindex $state_ctx 2]
+                } else {
+                    # State issued to another client or another user
+                    set STATE_OK 0
+                }
+            }
+            # Unknown or expired State: handled as a first round
+        }
+
+        # Verify the password against the hash of the current round
+        set PASSWORD_OK 0
+        if {$STATE_OK} {
+            set PASSWORD_OK [call check_password_hash $HASH_LIST $ROUND $PASSWORD]
+        }
+
+        if {$PASSWORD_OK} {
+            if {($ROUND + 1) < $HASH_COUNT} {
+                # More passwords expected: issue another Access-Challenge
+                set ResponseCode 11
+                set RAVP(18) "Additional Password (round [expr {$ROUND + 2}] of $HASH_COUNT)"
+                binary scan [md5 [AES::key 128]] H* state_value
+                table add -subtable radius_state -- $state_value [list [IP::client_addr] $USER_NAME [expr {$ROUND + 1}]] 120 300
+                set RAVP(24) $state_value
+            } else {
+                # Last password verified
                 set ResponseCode 2
                 set RAVP(18) "AUTHENTICATION SUCCEEDED"
-            } else {
-                # password verification failed
-                set ResponseCode 3
-                if {![info exists RAVP(18)]} {set RAVP(18) "wrong username Password"}
             }
-            # Delete state cookie to prevent reuse
-            table delete -subtable radius_state -- $STATE
+        } else {
+            set ResponseCode 3
+            if {![info exists RAVP(18)]} {set RAVP(18) "wrong username Password"}
         }
         ########## END OF AUTHENTICATION ############################
 
